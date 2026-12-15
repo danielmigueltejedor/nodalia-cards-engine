@@ -58,6 +58,13 @@ class NodaliaStorage:
             return deepcopy(default)
         return deepcopy(rows.get(key, default))
 
+    def get_readonly(self, section: str, key: str, default: Any = None) -> Any:
+        """Read one value without copying for internal read-only checks."""
+        rows = self._data.get(section, {})
+        if not isinstance(rows, dict):
+            return default
+        return rows.get(key, default)
+
     async def async_set(self, section: str, key: str, value: Any) -> None:
         """Persist one value immediately."""
         async with self._lock:
