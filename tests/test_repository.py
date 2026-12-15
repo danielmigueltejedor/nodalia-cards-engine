@@ -22,7 +22,7 @@ class RepositoryTests(unittest.TestCase):
         self.assertNotIn("filename", hacs)
         self.assertEqual(manifest["domain"], "nodalia")
         self.assertEqual(manifest["name"], "Nodalia Cards Engine")
-        self.assertEqual(manifest["version"], "3.0.1-alpha.2")
+        self.assertEqual(manifest["version"], "3.0.1")
         self.assertTrue(manifest["config_flow"])
         self.assertEqual(manifest["dependencies"], [])
         self.assertTrue((COMPONENT / "translations" / "en.json").exists())
