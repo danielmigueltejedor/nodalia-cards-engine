@@ -21,6 +21,8 @@ from .const import (
     MAX_NOTIFICATION_WATCHED_ENTITIES,
 )
 from .notification_engine import (
+    MAX_MESSAGE_LENGTH,
+    _safe_url,
     cooldown_identity,
     delivery_allowed,
     evaluate_transition,
@@ -29,12 +31,14 @@ from .notification_engine import (
     normalize_profile,
     passes_presence_context,
     referenced_template_tokens,
+    render_template,
     resolve_alert_url,
     watched_entities,
 )
 from .storage import NodaliaStorage
 
 _LOGGER = logging.getLogger(__name__)
+NOTIFY_SEND_TIMEOUT_SECONDS = 15.0
 
 
 class NodaliaNotificationManager:
@@ -45,11 +49,18 @@ class NodaliaNotificationManager:
         self.storage = storage
         self._profiles: dict[str, dict[str, Any]] = {}
         self._profiles_by_entity: dict[str, set[str]] = {}
+        self._watched_count_by_profile: dict[str, int] = {}
+        self._template_tokens_by_profile: dict[str, set[str]] = {}
         self._unsub_state_listener: Callable[[], None] | None = None
         self._unsub_forecast: Callable[[], None] | None = None
         self._forecast_lock = asyncio.Lock()
+        self._delivery_lock = asyncio.Lock()
         self._forecast_task: asyncio.Task | None = None
         self._started = False
+
+    def _read_runtime(self, key: str, default: Any) -> Any:
+        reader = getattr(self.storage, "get_readonly", self.storage.get)
+        return reader("notification_runtime", key, default)
 
     async def async_start(self) -> None:
         """Load profiles and start their shared indexed listener."""
@@ -98,6 +109,10 @@ class NodaliaNotificationManager:
     def profile_ids(self) -> list[str]:
         return sorted(self._profiles)
 
+    def profile_enabled(self, profile_id: str) -> bool:
+        profile = self._profiles.get(self._normalize_profile_id(profile_id))
+        return profile.get("enabled") is True if profile is not None else False
+
     def get_profile(self, profile_id: str = DEFAULT_NOTIFICATION_PROFILE) -> dict[str, Any] | None:
         profile = self._profiles.get(self._normalize_profile_id(profile_id))
         return deepcopy(profile) if profile is not None else None
@@ -134,8 +149,20 @@ class NodaliaNotificationManager:
             return False
         del self._profiles[normalized_id]
         deleted = await self.storage.async_delete("notifications", normalized_id)
+        self._cleanup_profile_runtime(normalized_id)
         self._rebuild_listener()
         return deleted
+
+    def _cleanup_profile_runtime(self, profile_id: str) -> None:
+        """Remove orphaned runtime rows when a notification profile is deleted."""
+        for key in ("dismissed", "inbox", "cooldowns", "snoozed"):
+            readonly = self._read_runtime(key, {})
+            if not isinstance(readonly, dict) or profile_id not in readonly:
+                continue
+            mutable = self.storage.get("notification_runtime", key, {})
+            if isinstance(mutable, dict) and profile_id in mutable:
+                del mutable[profile_id]
+                self.storage.set_delayed("notification_runtime", key, mutable)
 
     async def async_dismiss(self, profile_id: str, alert_id: str) -> None:
         """Share dismissals between all dashboards without a helper entity."""
@@ -143,6 +170,8 @@ class NodaliaNotificationManager:
         identity = str(alert_id or "").strip()[:240]
         if not profile or not identity:
             raise ValueError("Profile and alert id are required")
+        if profile != DEFAULT_NOTIFICATION_PROFILE and profile not in self._profiles:
+            raise ValueError("Notification profile not found")
         dismissed_root = self.storage.get("notification_runtime", "dismissed", {})
         if not isinstance(dismissed_root, dict):
             dismissed_root = {}
@@ -155,21 +184,32 @@ class NodaliaNotificationManager:
         self._mark_inbox_dismissed(profile, identity)
 
     def dismissed(self, profile_id: str) -> list[str]:
-        root = self.storage.get("notification_runtime", "dismissed", {})
+        root = self._read_runtime("dismissed", {})
         rows = root.get(self._normalize_profile_id(profile_id), []) if isinstance(root, dict) else []
         return [str(value) for value in rows] if isinstance(rows, list) else []
 
+    def _is_dismissed(self, profile_id: str, alert_id: str) -> bool:
+        if not alert_id:
+            return False
+        root = self._read_runtime("dismissed", {})
+        rows = root.get(self._normalize_profile_id(profile_id), []) if isinstance(root, dict) else []
+        return isinstance(rows, list) and alert_id in rows
+
     def list_inbox(self, profile_id: str = DEFAULT_NOTIFICATION_PROFILE) -> list[dict[str, Any]]:
         """Return the stored inbox for one profile, newest entry first."""
-        rows = self._inbox_rows(self._normalize_profile_id(profile_id))
+        rows = self._inbox_rows_readonly(self._normalize_profile_id(profile_id))
         return [deepcopy(row) for row in rows[:MAX_NOTIFICATION_INBOX]]
+
+    def _inbox_has_id(self, profile_id: str, alert_id: str) -> bool:
+        rows = self._inbox_rows_readonly(self._normalize_profile_id(profile_id))
+        return any(row.get("id") == alert_id for row in rows[:MAX_NOTIFICATION_INBOX])
 
     async def async_append_inbox(self, profile_id: str, alert: dict[str, Any]) -> dict[str, Any]:
         """Record one delivered alert so dashboards can render history."""
         profile = self._normalize_profile_id(profile_id)
         entry = self._inbox_entry(profile, alert)
         root = self._inbox_root()
-        rows = [row for row in self._inbox_rows(profile) if row.get("id") != entry["id"]]
+        rows = [row for row in self._inbox_rows_from(root, profile) if row.get("id") != entry["id"]]
         root[profile] = [entry, *rows][:MAX_NOTIFICATION_INBOX]
         self.storage.set_delayed("notification_runtime", "inbox", root)
         return deepcopy(entry)
@@ -178,7 +218,7 @@ class NodaliaNotificationManager:
         """Drop every stored inbox entry for one profile."""
         profile = self._normalize_profile_id(profile_id)
         root = self._inbox_root()
-        cleared = len(self._inbox_rows(profile))
+        cleared = len(self._inbox_rows_from(root, profile))
         if cleared:
             root[profile] = []
             self.storage.set_delayed("notification_runtime", "inbox", root)
@@ -186,18 +226,28 @@ class NodaliaNotificationManager:
 
     def inbox_count(self) -> int:
         """Return the total number of stored inbox entries across profiles."""
-        root = self._inbox_root()
+        root = self._read_runtime("inbox", {})
+        if not isinstance(root, dict):
+            return 0
         return sum(len(rows) for rows in root.values() if isinstance(rows, list))
 
     def _inbox_root(self) -> dict[str, Any]:
         root = self.storage.get("notification_runtime", "inbox", {})
         return root if isinstance(root, dict) else {}
 
-    def _inbox_rows(self, profile_id: str) -> list[dict[str, Any]]:
-        rows = self._inbox_root().get(profile_id, [])
+    def _inbox_rows_readonly(self, profile_id: str) -> list[dict[str, Any]]:
+        root = self._read_runtime("inbox", {})
+        return self._inbox_rows_from(root, profile_id) if isinstance(root, dict) else []
+
+    @staticmethod
+    def _inbox_rows_from(root: dict[str, Any], profile_id: str) -> list[dict[str, Any]]:
+        rows = root.get(profile_id, [])
         if not isinstance(rows, list):
             return []
         return [row for row in rows if isinstance(row, dict)]
+
+    def _inbox_rows(self, profile_id: str) -> list[dict[str, Any]]:
+        return self._inbox_rows_from(self._inbox_root(), profile_id)
 
     def _inbox_entry(self, profile_id: str, alert: dict[str, Any]) -> dict[str, Any]:
         identity = str(alert.get("id") or "").strip()[:240]
@@ -209,7 +259,7 @@ class NodaliaNotificationManager:
             "severity": str(alert.get("severity") or "info")[:32],
             "entity_id": str(alert.get("entity_id") or "")[:255],
             "created": dt_util.utcnow().isoformat(),
-            "dismissed": identity in self.dismissed(profile_id),
+            "dismissed": self._is_dismissed(profile_id, identity),
         }
         if isinstance(alert.get("measurements"), dict):
             entry["measurements"] = deepcopy(alert["measurements"])
@@ -221,10 +271,11 @@ class NodaliaNotificationManager:
         return entry
 
     def _mark_inbox_dismissed(self, profile_id: str, alert_id: str) -> None:
-        rows = self._inbox_rows(profile_id)
-        if not any(row.get("id") == alert_id and row.get("dismissed") is not True for row in rows):
+        readonly_rows = self._inbox_rows_readonly(profile_id)
+        if not any(row.get("id") == alert_id and row.get("dismissed") is not True for row in readonly_rows):
             return
         root = self._inbox_root()
+        rows = self._inbox_rows_from(root, profile_id)
         root[profile_id] = [
             {**row, "dismissed": True} if row.get("id") == alert_id else row for row in rows
         ]
@@ -286,6 +337,13 @@ class NodaliaNotificationManager:
         }
         return await self._async_deliver_if_allowed(normalized_id, profile, alert)
 
+    def health_counters(self) -> dict[str, int]:
+        """Return lightweight counters for status polling without rescanning templates."""
+        return {
+            "profile_count": len(self._profiles),
+            "inbox_count": self.inbox_count(),
+        }
+
     def diagnostics(self) -> dict[str, Any]:
         return {
             "profile_count": len(self._profiles),
@@ -294,8 +352,10 @@ class NodaliaNotificationManager:
             "profiles": {
                 profile_id: {
                     "enabled": profile.get("enabled") is True,
-                    "watched_entity_count": len(watched_entities(profile)),
-                    "inbox_count": len(self._inbox_rows(profile_id)),
+                    "watched_entity_count": self._watched_count_by_profile.get(
+                        profile_id, len(watched_entities(profile))
+                    ),
+                    "inbox_count": len(self._inbox_rows_readonly(profile_id)),
                     "target_count": len(profile.get("notify", {}).get("entities", []))
                     + len(profile.get("notify", {}).get("services", [])),
                 }
@@ -313,10 +373,17 @@ class NodaliaNotificationManager:
             self._unsub_state_listener()
             self._unsub_state_listener = None
         by_entity: dict[str, set[str]] = {}
+        watched_counts: dict[str, int] = {}
+        template_tokens: dict[str, set[str]] = {}
         for profile_id, profile in self._profiles.items():
-            for entity_id in watched_entities(profile):
+            watched = watched_entities(profile)
+            watched_counts[profile_id] = len(watched)
+            template_tokens[profile_id] = referenced_template_tokens(profile)
+            for entity_id in watched:
                 by_entity.setdefault(entity_id, set()).add(profile_id)
         self._profiles_by_entity = by_entity
+        self._watched_count_by_profile = watched_counts
+        self._template_tokens_by_profile = template_tokens
         if by_entity:
             self._unsub_state_listener = async_track_state_change_event(
                 self.hass,
@@ -342,10 +409,12 @@ class NodaliaNotificationManager:
                 getattr(new_state, "state", None),
                 getattr(new_state, "attributes", None),
                 getattr(old_state, "attributes", None),
-                self._template_values(profile, entity_id),
                 language=(
                     str(profile.get("language") or "").strip()
                     or getattr(self.hass.config, "language", "en")
+                ),
+                template_values_provider=lambda p=profile, e=entity_id, pid=profile_id: self._template_values(
+                    p, e, pid
                 ),
             )
             for alert in alerts:
@@ -358,10 +427,10 @@ class NodaliaNotificationManager:
         entity_id: str,
     ) -> None:
         """Expire a visual dismissal when its source entity changes again."""
-        root = self.storage.get("notification_runtime", "dismissed", {})
-        if not isinstance(root, dict):
+        readonly_root = self._read_runtime("dismissed", {})
+        if not isinstance(readonly_root, dict):
             return
-        current = root.get(profile_id, [])
+        current = readonly_root.get(profile_id, [])
         if not isinstance(current, list) or not current:
             return
         identities = {
@@ -396,6 +465,9 @@ class NodaliaNotificationManager:
         ]
         if len(filtered) == len(current):
             return
+        root = self.storage.get("notification_runtime", "dismissed", {})
+        if not isinstance(root, dict):
+            return
         root[profile_id] = filtered
         self.storage.set_delayed("notification_runtime", "dismissed", root)
 
@@ -405,50 +477,60 @@ class NodaliaNotificationManager:
         profile: dict[str, Any],
         alert: dict[str, Any],
     ) -> int:
-        if self.is_snoozed(profile_id, str(alert.get("id") or "")):
-            return 0
-        if not delivery_allowed(profile, alert):
-            return 0
-        now = dt_util.now()
-        if is_within_quiet_hours(profile, now):
-            quiet = profile.get("context", {}).get("quiet_hours", {})
-            if alert.get("severity") != "critical" or quiet.get("allow_critical") is not True:
+        async with self._delivery_lock:
+            alert_id = str(alert.get("id") or "")
+            if self.is_snoozed(profile_id, alert_id):
                 return 0
-        context = profile.get("context", {})
-        presence_entity = str(context.get("presence_entity") or "")
-        presence_state = self.hass.states.get(presence_entity) if presence_entity else None
-        if presence_entity and not passes_presence_context(profile, getattr(presence_state, "state", None)):
-            return 0
-        if str(alert.get("id") or "") in self.dismissed(profile_id):
-            return 0
+            if not delivery_allowed(profile, alert):
+                return 0
+            now = dt_util.now()
+            if is_within_quiet_hours(profile, now):
+                quiet = profile.get("context", {}).get("quiet_hours", {})
+                if alert.get("severity") != "critical" or quiet.get("allow_critical") is not True:
+                    return 0
+            context = profile.get("context", {})
+            presence_entity = str(context.get("presence_entity") or "")
+            presence_state = self.hass.states.get(presence_entity) if presence_entity else None
+            if presence_entity and not passes_presence_context(profile, getattr(presence_state, "state", None)):
+                return 0
+            if self._is_dismissed(profile_id, alert_id):
+                return 0
 
-        notify = profile.get("notify", {})
-        identity = cooldown_identity(profile, alert)
-        cooldown_seconds = float(notify.get("cooldown_minutes") or 0) * 60
-        cooldown_root = self.storage.get("notification_runtime", "cooldowns", {})
-        if not isinstance(cooldown_root, dict):
-            cooldown_root = {}
-        profile_cooldowns = cooldown_root.get(profile_id, {})
-        if not isinstance(profile_cooldowns, dict):
-            profile_cooldowns = {}
-        now_timestamp = dt_util.utcnow().timestamp()
-        last_timestamp = float(profile_cooldowns.get(identity) or 0)
-        if cooldown_seconds > 0 and now_timestamp - last_timestamp < cooldown_seconds:
-            return 0
+            notify = profile.get("notify", {})
+            identity = cooldown_identity(profile, alert)
+            cooldown_seconds = float(notify.get("cooldown_minutes") or 0) * 60
+            readonly_cooldowns = self._read_runtime("cooldowns", {})
+            readonly_profile_cooldowns = (
+                readonly_cooldowns.get(profile_id, {}) if isinstance(readonly_cooldowns, dict) else {}
+            )
+            now_timestamp = dt_util.utcnow().timestamp()
+            last_timestamp = (
+                float(readonly_profile_cooldowns.get(identity) or 0)
+                if isinstance(readonly_profile_cooldowns, dict)
+                else 0.0
+            )
+            if cooldown_seconds > 0 and now_timestamp - last_timestamp < cooldown_seconds:
+                return 0
 
-        delivered = await self._async_send(profile, alert)
-        if delivered:
-            profile_cooldowns[identity] = now_timestamp
-            cutoff = now_timestamp - max(cooldown_seconds * 4, 86400)
-            profile_cooldowns = {
-                key: timestamp
-                for key, timestamp in profile_cooldowns.items()
-                if float(timestamp or 0) >= cutoff
-            }
-            cooldown_root[profile_id] = profile_cooldowns
-            self.storage.set_delayed("notification_runtime", "cooldowns", cooldown_root)
-            await self.async_append_inbox(profile_id, alert)
-        return delivered
+            delivered = await self._async_send(profile, alert)
+            if delivered:
+                cooldown_root = self.storage.get("notification_runtime", "cooldowns", {})
+                if not isinstance(cooldown_root, dict):
+                    cooldown_root = {}
+                profile_cooldowns = cooldown_root.get(profile_id, {})
+                if not isinstance(profile_cooldowns, dict):
+                    profile_cooldowns = {}
+                profile_cooldowns[identity] = now_timestamp
+                cutoff = now_timestamp - max(cooldown_seconds * 4, 86400)
+                profile_cooldowns = {
+                    key: timestamp
+                    for key, timestamp in profile_cooldowns.items()
+                    if float(timestamp or 0) >= cutoff
+                }
+                cooldown_root[profile_id] = profile_cooldowns
+                self.storage.set_delayed("notification_runtime", "cooldowns", cooldown_root)
+                await self.async_append_inbox(profile_id, alert)
+            return delivered
 
     async def _async_send(self, profile: dict[str, Any], alert: dict[str, Any]) -> int:
         notify = profile.get("notify", {})
@@ -464,10 +546,7 @@ class NodaliaNotificationManager:
         if alert_id:
             notification_data["tag"] = f"nodalia:{alert_id}"
         url = str(alert.get("url") or "").strip()[:2048]
-        if (
-            (url.startswith("/") and not url.startswith("//") and "\\" not in url)
-            or url.startswith(("https://", "http://"))
-        ):
+        if _safe_url(url):
             notification_data["url"] = url
             notification_data["clickAction"] = url
             action_label = str(alert.get("action_label") or "").strip()[:100]
@@ -491,12 +570,15 @@ class NodaliaNotificationManager:
         if modern_targets and self.hass.services.has_service("notify", "send_message"):
             for target in modern_targets:
                 try:
-                    await self.hass.services.async_call(
-                        "notify",
-                        "send_message",
-                        entity_payload,
-                        blocking=True,
-                        target={"entity_id": [target]},
+                    await asyncio.wait_for(
+                        self.hass.services.async_call(
+                            "notify",
+                            "send_message",
+                            entity_payload,
+                            blocking=True,
+                            target={"entity_id": [target]},
+                        ),
+                        timeout=NOTIFY_SEND_TIMEOUT_SECONDS,
                     )
                     delivered += 1
                 except Exception as err:  # noqa: BLE001 - notify platforms raise mixed errors
@@ -512,18 +594,26 @@ class NodaliaNotificationManager:
             if not self.hass.services.has_service("notify", service_part):
                 continue
             try:
-                await self.hass.services.async_call(
-                    "notify",
-                    service_part,
-                    legacy_payload,
-                    blocking=True,
+                await asyncio.wait_for(
+                    self.hass.services.async_call(
+                        "notify",
+                        service_part,
+                        legacy_payload,
+                        blocking=True,
+                    ),
+                    timeout=NOTIFY_SEND_TIMEOUT_SECONDS,
                 )
                 delivered += 1
             except Exception as err:  # noqa: BLE001 - notify platforms raise mixed errors
                 _LOGGER.warning("Nodalia notification service %s failed: %s", service, err)
         return delivered
 
-    def _template_values(self, profile: dict[str, Any], source_entity_id: str) -> dict[str, str]:
+    def _template_values(
+        self,
+        profile: dict[str, Any],
+        source_entity_id: str,
+        profile_id: str | None = None,
+    ) -> dict[str, str]:
         """Resolve the card's bounded, non-executable placeholder language."""
         values: dict[str, str] = {}
         source = self.hass.states.get(source_entity_id)
@@ -533,9 +623,18 @@ class NodaliaNotificationManager:
                     values[key] = self._stringify_template_value(value)
             values["source"] = str(source.attributes.get("friendly_name") or source_entity_id)
             values["state"] = str(source.state or "")
-            values["time"] = source.last_changed.astimezone().strftime("%H:%M")
+            last_changed = getattr(source, "last_changed", None)
+            if last_changed is not None:
+                as_local = getattr(dt_util, "as_local", None)
+                local_dt = as_local(last_changed) if callable(as_local) else last_changed.astimezone()
+                values["time"] = local_dt.strftime("%H:%M")
 
-        for token in referenced_template_tokens(profile):
+        tokens = (
+            self._template_tokens_by_profile.get(profile_id)
+            if profile_id is not None and profile_id in self._template_tokens_by_profile
+            else referenced_template_tokens(profile)
+        )
+        for token in tokens:
             entity_id, separator, attribute = token.rpartition(".")
             if not separator or "." not in entity_id:
                 entity_id, attribute = token, ""
@@ -568,10 +667,7 @@ class NodaliaNotificationManager:
 
     @staticmethod
     def _render(template: Any, values: dict[str, str]) -> str:
-        rendered = str(template or "")
-        for key, value in values.items():
-            rendered = rendered.replace("{" + key + "}", value)
-        return rendered
+        return render_template(str(template or ""), values)
 
     @staticmethod
     def _stringify_template_value(value: Any) -> str:
@@ -579,16 +675,20 @@ class NodaliaNotificationManager:
             return ""
         if isinstance(value, (dict, list)):
             try:
-                return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                return json.dumps(value, ensure_ascii=False, separators=(",", ":"))[:MAX_MESSAGE_LENGTH]
             except (TypeError, ValueError):
-                return str(value)
-        return str(value)
+                return str(value)[:MAX_MESSAGE_LENGTH]
+        return str(value)[:MAX_MESSAGE_LENGTH]
 
 
     def is_snoozed(self, profile_id: str, alert_id: str) -> bool:
-        root = self.storage.get("notification_runtime", "snoozed", {})
-        rows = root.get(profile_id, {}) if isinstance(root, dict) else {}
-        until = rows.get(alert_id) if isinstance(rows, dict) else None
+        normalized_profile = self._normalize_profile_id(profile_id)
+        normalized_alert = str(alert_id or "").strip()
+        if not normalized_profile or not normalized_alert:
+            return False
+        root = self._read_runtime("snoozed", {})
+        rows = root.get(normalized_profile, {}) if isinstance(root, dict) else {}
+        until = rows.get(normalized_alert) if isinstance(rows, dict) else None
         return isinstance(until, (int, float)) and until > dt_util.utcnow().timestamp()
 
     def _queue_forecast_refresh(self) -> None:
@@ -626,8 +726,8 @@ class NodaliaNotificationManager:
                     current_state = self.hass.states.get(entity_id)
                     if current_state is None:
                         continue
-                    alerts = evaluate_forecasts(profile, entity_id, forecast, current_state.attributes, dt_util.now(), self._template_values(profile, entity_id), str(profile.get("language") or getattr(self.hass.config, "language", "en")))
+                    alerts = evaluate_forecasts(profile, entity_id, forecast, current_state.attributes, dt_util.now(), self._template_values(profile, entity_id, profile_id), str(profile.get("language") or getattr(self.hass.config, "language", "en")))
                     for alert in alerts:
-                        if any(row.get("id") == alert["id"] for row in self.list_inbox(profile_id)):
+                        if self._inbox_has_id(profile_id, alert["id"]):
                             continue
                         await self._async_deliver_if_allowed(profile_id, profile, alert)

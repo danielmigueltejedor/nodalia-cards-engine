@@ -35,7 +35,7 @@ def _runtime(hass: HomeAssistant) -> NodaliaRuntime | None:
     if not isinstance(domain_data, dict):
         return None
     runtime = domain_data.get(DATA_RUNTIME)
-    return runtime if isinstance(runtime, NodaliaRuntime) else None
+    return runtime if isinstance(runtime, NodaliaRuntime) and runtime.started else None
 
 
 def _send_runtime_missing(connection, msg: dict[str, Any]) -> None:
@@ -85,8 +85,8 @@ def _health(runtime: NodaliaRuntime | None) -> dict[str, Any]:
             "override_count": 0,
             "last_error": "",
         }
-    notifications = runtime.notifications.diagnostics()
-    climate = runtime.climate.diagnostics()
+    notifications = runtime.notifications.health_counters()
+    climate = runtime.climate.health_counters()
     return {
         "profile_count": notifications.get("profile_count", 0),
         "schedule_count": climate.get("schedule_count", 0),
@@ -132,7 +132,7 @@ async def websocket_notifications_list(hass, connection, msg) -> None:
     profiles = [
         {
             "id": profile_id,
-            "enabled": (runtime.notifications.get_profile(profile_id) or {}).get("enabled") is True,
+            "enabled": runtime.notifications.profile_enabled(profile_id),
         }
         for profile_id in runtime.notifications.profile_ids()
     ]

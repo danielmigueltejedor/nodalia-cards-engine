@@ -48,8 +48,10 @@ def parse_until(value: Any) -> datetime | None:
     text = str(value or "").strip()
     if not text:
         return None
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return datetime.fromisoformat(text)
     except ValueError:
         return None
 

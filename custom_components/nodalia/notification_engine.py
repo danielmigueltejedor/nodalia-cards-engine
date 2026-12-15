@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
 import math
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 SEVERITY_SCORE = {"info": 1, "success": 2, "warning": 3, "critical": 4}
 INACTIVE_ERROR_STATES = {"", "0", "none", "ok", "unknown", "unavailable"}
@@ -549,6 +551,19 @@ def format_measurement(value: Any, unit: str = "", *, kind: str = "") -> tuple[s
     return f"{text}{resolved_unit}", resolved_unit
 
 
+def _contains_entity(rows: Any, entity_id: str) -> bool:
+    """Check membership in a list of entity ids without allocating a set/list."""
+    if not isinstance(rows, list) or not entity_id:
+        return False
+    for item in rows:
+        if isinstance(item, str):
+            if item == entity_id or item.strip() == entity_id:
+                return True
+        elif item is not None and str(item).strip() == entity_id:
+            return True
+    return False
+
+
 def evaluate_transition(
     profile: dict[str, Any],
     entity_id: str,
@@ -558,6 +573,8 @@ def evaluate_transition(
     old_attributes: dict[str, Any] | None = None,
     template_values: dict[str, str] | None = None,
     language: str = "en",
+    *,
+    template_values_provider: Callable[[], dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build zero or more backend alerts for one state transition."""
     attrs = _mapping(attributes)
@@ -568,6 +585,14 @@ def evaluate_transition(
     new_text = str(new_value if new_value is not None else "").strip()
     if old_text == new_text and attrs == old_attrs:
         return []
+
+    resolved_template_values = template_values
+
+    def get_template_values() -> dict[str, str] | None:
+        nonlocal resolved_template_values
+        if resolved_template_values is None and template_values_provider is not None:
+            resolved_template_values = template_values_provider()
+        return resolved_template_values
 
     alerts: list[dict[str, Any]] = []
     for row in _rows(profile.get("custom")):
@@ -587,7 +612,7 @@ def evaluate_transition(
                     friendly=friendly,
                     unit=unit,
                     custom=custom,
-                    template_values=template_values,
+                    template_values=get_template_values(),
                     language=language,
                 )
             )
@@ -603,15 +628,15 @@ def evaluate_transition(
     new_number = optional_number(new_value)
     old_number = optional_number(old_value)
 
-    if entity_id in _strings(entities.get("door")) and new_lower == "on" and old_lower != "on":
+    if _contains_entity(entities.get("door"), entity_id) and new_lower == "on" and old_lower != "on":
         kind = "door"
-    elif entity_id in _strings(entities.get("window")) and new_lower == "on" and old_lower != "on":
+    elif _contains_entity(entities.get("window"), entity_id) and new_lower == "on" and old_lower != "on":
         kind = "window"
-    elif entity_id in _strings(entities.get("motion")) and new_lower == "on" and old_lower != "on":
+    elif _contains_entity(entities.get("motion"), entity_id) and new_lower == "on" and old_lower != "on":
         kind = "motion"
-    elif entity_id in _strings(entities.get("vacuum")) and new_lower in {"error", "unavailable"} and old_lower != new_lower:
+    elif _contains_entity(entities.get("vacuum"), entity_id) and new_lower in {"error", "unavailable"} and old_lower != new_lower:
         kind = "vacuum"
-    elif entity_id in _strings(entities.get("vacuum_error")) and new_lower not in INACTIVE_ERROR_STATES and old_lower != new_lower:
+    elif _contains_entity(entities.get("vacuum_error"), entity_id) and new_lower not in INACTIVE_ERROR_STATES and old_lower != new_lower:
         kind = "vacuum"
     elif crossed_high(entity_id, entities.get("temperature"), new_number, old_number, thresholds.get("hot_temperature")):
         kind = "hot"
@@ -639,19 +664,21 @@ def evaluate_transition(
         kind = "humidity_low"
 
     alert_value: Any = new_value
-    alert_template_values = template_values
-    if not kind and entity_id in _strings(entities.get("weather")):
+    new_probability: float | None = None
+    if not kind and _contains_entity(entities.get("weather"), entity_id):
         new_probability = rain_probability(attrs)
         old_probability = rain_probability(old_attrs)
         if crossed_threshold(new_probability, old_probability, thresholds.get("rain_probability")):
             kind = "rain"
             alert_value, unit = new_probability, "%"
-            alert_template_values = {**(template_values or {}), **rain_template_values(attrs, new_probability)}
-    if not kind and entity_id in _strings(entities.get("media_player")):
+    if not kind and _contains_entity(entities.get("media_player"), entity_id):
         if new_lower in MEDIA_ABSENT_STATES and old_lower in MEDIA_ACTIVE_STATES:
             kind = "media_absence"
 
     if kind:
+        alert_template_values = get_template_values()
+        if kind == "rain":
+            alert_template_values = {**(alert_template_values or {}), **rain_template_values(attrs, new_probability)}
         alerts.append(
             build_alert(
                 profile,
@@ -694,12 +721,12 @@ def crossed_threshold(new: float | None, old: float | None, threshold: Any) -> b
 
 def crossed_high(entity_id: str, rows: Any, new: float | None, old: float | None, threshold: Any) -> bool:
     limit = optional_number(threshold)
-    return entity_id in _strings(rows) and new is not None and limit is not None and new >= limit and (old is None or old < limit)
+    return _contains_entity(rows, entity_id) and new is not None and limit is not None and new >= limit and (old is None or old < limit)
 
 
 def crossed_low(entity_id: str, rows: Any, new: float | None, old: float | None, threshold: Any) -> bool:
     limit = optional_number(threshold)
-    return entity_id in _strings(rows) and new is not None and limit is not None and new <= limit and (old is None or old > limit)
+    return _contains_entity(rows, entity_id) and new is not None and limit is not None and new <= limit and (old is None or old > limit)
 
 
 def custom_condition_matches(condition: Any, old_value: Any, new_value: Any, expected: Any) -> bool:
@@ -804,17 +831,36 @@ def resolve_alert_url(*sources: dict[str, Any]) -> str:
 
 def _safe_url(value: Any, local_only: bool = False) -> bool:
     candidate = str(value or "").strip()
+    if not candidate or len(candidate) > MAX_URL_LENGTH:
+        return False
+    if any(ord(char) < 32 or ord(char) == 127 for char in candidate):
+        return False
     if candidate.startswith("/") and not candidate.startswith("//") and "\\" not in candidate:
         return True
-    return not local_only and candidate.startswith(("https://", "http://"))
+    if local_only:
+        return False
+    if not candidate.startswith(("https://", "http://")):
+        return False
+    try:
+        parsed = urlparse(candidate)
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
 
 def render_template(template: str, values: dict[str, str]) -> str:
-    """Replace the small, non-executable placeholder language used by cards."""
+    """Replace the small, non-executable placeholder language in a single pass."""
     rendered = str(template or "")
-    for key, value in values.items():
-        rendered = rendered.replace("{" + key + "}", str(value))
-    return rendered
+    if not rendered or not values or "{" not in rendered:
+        return rendered[:MAX_MESSAGE_LENGTH]
+
+    def _replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key in values:
+            return str(values[key])
+        return match.group(0)
+
+    return TEMPLATE_TOKEN_PATTERN.sub(_replace, rendered)[:MAX_MESSAGE_LENGTH]
 
 
 def alert_passes_minimum(profile: dict[str, Any], alert: dict[str, Any]) -> bool:
@@ -868,19 +914,24 @@ def rain_template_values(attributes: dict[str, Any], probability: Any) -> dict[s
 def evaluate_forecasts(profile: dict[str, Any], entity_id: str, rows: Any, attributes: dict[str, Any], now: datetime, template_values: dict[str, str] | None = None, language: str = "en") -> list[dict[str, Any]]:
     """Evaluate upcoming rain; forecast temperatures never replace current readings."""
     candidates = []
-    lookahead = timedelta(hours=max(0, min(72, _number(profile.get("thresholds", {}).get("rain_lookahead_hours"), 6))))
+    thresholds = _mapping(profile.get("thresholds"))
+    lookahead = timedelta(hours=max(0.0, min(72.0, _number(thresholds.get("rain_lookahead_hours"), 6.0))))
+    rain_threshold = _number(thresholds.get("rain_probability"), 50.0)
     for row in _rows(rows)[:256]:
         if not isinstance(row, dict):
             continue
+        raw_dt = str(row.get("datetime") or "").strip()
+        if raw_dt.endswith(("Z", "z")):
+            raw_dt = f"{raw_dt[:-1]}+00:00"
         try:
-            at = datetime.fromisoformat(str(row.get("datetime") or "").replace("Z", "+00:00"))
+            at = datetime.fromisoformat(raw_dt)
         except ValueError:
             continue
         if at.tzinfo is None or not now <= at <= now + lookahead:
             continue
         probability = rain_probability(row)
         rainy = str(row.get("condition") or "").lower() in {"rainy", "pouring", "lightning-rainy"}
-        if rainy or (probability is not None and probability >= profile.get("thresholds", {}).get("rain_probability", 50)):
+        if rainy or (probability is not None and probability >= rain_threshold):
             candidates.append((at, row, probability))
     if not candidates:
         return []

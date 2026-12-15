@@ -81,7 +81,7 @@ class NodaliaClimateManager:
             raise ValueError(f"At most {MAX_CLIMATE_SCHEDULES} climate schedules are supported")
         schedule = normalize_schedule(entity, raw_schedule, MAX_CLIMATE_SLOTS)
         # Preserve an active override when the card saves slots without re-sending it.
-        if "override" not in (raw_schedule or {}) and isinstance(raw_schedule, dict):
+        if isinstance(raw_schedule, dict) and "override" not in raw_schedule:
             existing = self._schedules.get(entity) or {}
             if existing.get("override"):
                 schedule["override"] = deepcopy(existing["override"])
@@ -152,6 +152,16 @@ class NodaliaClimateManager:
             }
             for entity_id, schedule in sorted(self._schedules.items())
         ]
+
+    def health_counters(self) -> dict[str, int]:
+        """Return lightweight counters for status polling without scanning slot calendars."""
+        now = dt_util.now()
+        return {
+            "schedule_count": len(self._schedules),
+            "override_count": sum(
+                1 for schedule in self._schedules.values() if self._override_is_active(schedule, now)
+            ),
+        }
 
     def diagnostics(self) -> dict[str, Any]:
         now = dt_util.now()

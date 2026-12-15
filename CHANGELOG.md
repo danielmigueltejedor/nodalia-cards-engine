@@ -1,14 +1,35 @@
 # Changelog
 
-## [Unreleased]
+## [3.0.1-alpha.1] - 2026-12-15
 
-### Changed
+Security, reliability, and performance audit prerelease for Nodalia Cards Engine.
 
-- Replace the README header with the supplied Nodalia Cards Engine wordmark and the integration brand icon with its matching PNG, including a high-density variant. Preserve transparency and trim excess outer margins.
+### Security
+
+- Render notification placeholders in a single pass (`render_template`) to prevent second-order placeholder expansion from untrusted entity states or attributes, and bound stringified attribute values.
+- Harden notification URL validation (`_safe_url`) to reject ASCII control characters, backslash paths, and empty-host HTTP(S) URLs, reusing the same check at mobile delivery time.
+- Reject shared dismissal writes for unknown non-default notification profiles so unconfigured profile ids cannot grow persistent storage unboundedly.
+- Require `runtime.started` on v1/v2 WebSocket handlers to match API v3 and service-action lifecycle guards.
+- Serialize concurrent snooze updates and cooldown-gated notification deliveries with async locks to prevent lost writes and duplicate pushes.
 
 ### Fixed
 
 - Re-evaluate a weekly climate schedule when the active slot ends and a different enabled slot takes over, including a shorter slot that was covering an overnight slot from the previous day. A slot end that leaves no other slot active still waits for the next start.
+- Normalize profile ids in `is_snoozed` and strip whitespace from snoozed alert ids so snooze checks match across mixed-case or padded inputs.
+- Clean up orphaned `dismissed`, `inbox`, `cooldowns`, and `snoozed` runtime rows when deleting a notification profile.
+- Guard `{time}` template formatting when `last_changed` is absent and convert timestamps using Home Assistant's local timezone instead of the host OS timezone.
+- Prevent `TypeError` in `async_set_schedule` on non-mapping payloads, coerce string rain-probability thresholds safely in forecast evaluation, parse trailing `Z`/`z` suffixes cleanly in `parse_until`, and fall back to UTC if Home Assistant's timezone configuration is invalid.
+- Enforce a per-target timeout on outgoing `notify` service calls so one stalled mobile target cannot block remaining targets.
+
+### Performance
+
+- Use read-only storage lookups for internal dismissal, snooze, cooldown, and inbox checks instead of deep-copying persistent runtime state on every state change.
+- Cache per-profile template tokens and watched-entity counts on listener rebuild, evaluate template values lazily only when a transition actually triggers an alert, and avoid rebuilding entity lists on every transition check.
+- Serve `nodalia/status` health counters and `nodalia/notifications/list` from lightweight counters without rescanning templates, deep-copying full profiles, or computing climate schedules across the week.
+
+### Changed
+
+- Replace the README header with the supplied Nodalia Cards Engine wordmark and the integration brand icon with its matching PNG, including a high-density variant. Preserve transparency and trim excess outer margins.
 
 ## [3.0.0] - 2026-10-03
 
