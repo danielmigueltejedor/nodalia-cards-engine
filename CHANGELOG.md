@@ -1,5 +1,46 @@
 # Changelog
 
+## [3.0.1] - 2026-12-15
+
+Maintenance and security release for Nodalia Cards Engine, consolidating the two-pass audit across `3.0.1-alpha.1` and `3.0.1-alpha.2`. Companion frontend: Nodalia Cards `3.0.8`.
+
+### Security
+
+- Render notification placeholders in a single pass (`render_template`) to prevent second-order placeholder expansion from untrusted entity states or attributes, and bound stringified attribute values.
+- Harden notification URL validation (`_safe_url`) to reject ASCII control characters, backslash paths, and empty-host HTTP(S) URLs; sanitize persisted `url` fields (`smart`, `overrides`, `custom`, `external_alerts`) during `normalize_profile` as well as at delivery time.
+- Reject shared dismissal writes for unknown non-default notification profiles so unconfigured profile ids cannot grow persistent storage unboundedly.
+- Require `runtime.started` on v1/v2 WebSocket handlers to match API v3 and service-action lifecycle guards.
+- Catch non-JSON-serializable payloads cleanly in `normalize_session` (raising `ValueError` for `invalid_format`) and strip whitespace on `entity_id` in API v3 climate/vacuum handlers.
+- Serialize concurrent snooze updates and cooldown-gated notification deliveries with async locks to prevent lost writes and duplicate pushes.
+
+### Fixed
+
+- Re-evaluate a weekly climate schedule when the active slot ends and a different enabled slot takes over, including a shorter slot covering an overnight slot from the previous day, and honor the timer-provided boundary timestamp (`max(now, dt_util.now())`) in `_async_schedule_boundary` so sub-millisecond early timer fires cannot re-apply the outgoing slot or spin.
+- Accept `HH:MM:SS` clock strings emitted by Home Assistant time selectors in both climate schedules (`parse_clock`) and quiet hours (`normalize_clock`).
+- Enforce a 15-second timeout on outgoing climate and mobile `notify` service calls so stalled targets cannot block subsequent actions.
+- Request a follow-up weather forecast pass when a profile is updated while a forecast refresh is already in flight instead of waiting for the next 15-minute tick.
+- Normalize profile ids in `is_snoozed`, strip whitespace from snoozed alert ids, clean up orphaned `dismissed`/`inbox`/`cooldowns`/`snoozed` runtime rows on profile deletion, and normalize missing or corrupted `notification_runtime` subkeys during `NodaliaStorage.async_load`.
+- Guard `{time}` template formatting when `last_changed` is absent, convert timestamps using Home Assistant's local timezone (falling back to UTC if invalid), prevent `TypeError` in `async_set_schedule` on non-mapping payloads, coerce string rain-probability thresholds safely, and parse trailing `Z`/`z` suffixes cleanly in `parse_until`.
+
+### Performance
+
+- Use read-only storage lookups for internal dismissal, snooze, cooldown, and inbox checks instead of deep-copying persistent runtime state on every state change.
+- Cache per-profile template tokens and watched-entity counts on listener rebuild, evaluate template values lazily only on alert transitions, and serve `nodalia/status` and `nodalia/notifications/list` from lightweight counters without rescanning templates or recomputing weekly schedules.
+- Isolate notification delivery locks per profile (`_delivery_locks`) and dispatch outgoing mobile targets concurrently via `asyncio.gather` so one stalled device or profile cannot delay others.
+
+### Changed
+
+- Replace the README header with the supplied Nodalia Cards Engine wordmark and the integration brand icon with its matching PNG, including a high-density variant.
+
+### Compatibility and upgrade
+
+- API range remains `1`–`3` and storage version remains `1`; no storage migration or configuration changes are required.
+- Update the HACS integration and restart Home Assistant.
+
+### Validation
+
+- 71 unit and integration tests plus 6 repository contract tests passing, alongside `compileall`, CodeQL, SonarCloud, HACS, and Hassfest checks.
+
 ## [3.0.1-alpha.2] - 2026-12-15
 
 Second audit pass covering notification delivery concurrency, input hardening, and schedule boundary reliability.
