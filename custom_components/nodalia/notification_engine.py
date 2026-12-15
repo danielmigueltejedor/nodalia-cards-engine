@@ -244,6 +244,12 @@ def optional_number(value: Any) -> float | None:
         return None
 
 
+def _sanitize_url(value: Any) -> str:
+    """Keep only safe dashboard or web URLs when persisting profile rules."""
+    candidate = _text(value, MAX_URL_LENGTH)
+    return candidate if _safe_url(candidate) else ""
+
+
 def normalize_profile(raw: Any) -> dict[str, Any]:
     """Normalize an untrusted profile before persistence or evaluation."""
     source = _mapping(raw)
@@ -274,7 +280,7 @@ def normalize_profile(raw: Any) -> dict[str, Any]:
             "title": _text(row.get("title"), MAX_TITLE_LENGTH),
             "message": _text(row.get("message"), MAX_MESSAGE_LENGTH),
             "mobile": normalize_mobile_policy(row.get("mobile")),
-            "url": _text(row.get("url"), MAX_URL_LENGTH),
+            "url": _sanitize_url(row.get("url")),
             "action_label": _text(row.get("action_label"), MAX_ACTION_LABEL_LENGTH),
             "tap_action": normalize_tap_action(row.get("tap_action")),
         }
@@ -289,7 +295,7 @@ def normalize_profile(raw: Any) -> dict[str, Any]:
             "title": _text(row.get("title"), MAX_TITLE_LENGTH),
             "message": _text(row.get("message"), MAX_MESSAGE_LENGTH),
             "mobile": normalize_mobile_policy(row.get("mobile"), allow_inherit=True),
-            "url": _text(row.get("url"), MAX_URL_LENGTH),
+            "url": _sanitize_url(row.get("url")),
             "action_label": _text(row.get("action_label"), MAX_ACTION_LABEL_LENGTH),
             "tap_action": normalize_tap_action(row.get("tap_action")),
         }
@@ -311,7 +317,7 @@ def normalize_profile(raw: Any) -> dict[str, Any]:
                 "message": _text(row.get("message"), MAX_MESSAGE_LENGTH, "{name}: {value}"),
                 "severity": normalize_severity(row.get("severity")),
                 "mobile": normalize_mobile_policy(row.get("mobile")),
-                "url": _text(row.get("url"), MAX_URL_LENGTH),
+                "url": _sanitize_url(row.get("url")),
                 "action_label": _text(row.get("action_label"), MAX_ACTION_LABEL_LENGTH),
                 "tap_action": normalize_tap_action(row.get("tap_action")),
             }
@@ -333,7 +339,7 @@ def normalize_profile(raw: Any) -> dict[str, Any]:
                 "entity": _text(row.get("entity"), MAX_ENTITY_ID_LENGTH),
                 "source": _text(row.get("source"), MAX_TITLE_LENGTH),
                 "mobile": normalize_mobile_policy(row.get("mobile")),
-                "url": _text(row.get("url"), MAX_URL_LENGTH),
+                "url": _sanitize_url(row.get("url")),
                 "action_label": _text(row.get("action_label"), MAX_ACTION_LABEL_LENGTH),
                 "tap_action": normalize_tap_action(row.get("tap_action")),
             }
@@ -415,13 +421,14 @@ def normalize_severity(value: Any, fallback: str = "info") -> str:
 def normalize_clock(value: Any, fallback: str) -> str:
     text = str(value or "").strip()
     parts = text.split(":")
-    if len(parts) != 2:
+    if len(parts) not in {2, 3}:
         return fallback
     try:
         hour, minute = int(parts[0]), int(parts[1])
+        second = int(parts[2]) if len(parts) == 3 else 0
     except ValueError:
         return fallback
-    if not 0 <= hour <= 23 or not 0 <= minute <= 59:
+    if not 0 <= hour <= 23 or not 0 <= minute <= 59 or not 0 <= second <= 59:
         return fallback
     return f"{hour:02d}:{minute:02d}"
 

@@ -321,6 +321,85 @@ class AuditRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["entity_id"], "climate.salon")
         self.assertEqual(manager.health_counters(), {"schedule_count": 1, "override_count": 0})
 
+    def test_profile_sanitizes_unsafe_urls_and_accepts_hhmmss_clocks(self) -> None:
+        engine = MOD["notification_engine"]
+        climate_engine = MOD["climate_engine"]
+        profile = engine.normalize_profile(
+            {
+                "context": {"quiet_hours": {"enabled": True, "start": "22:30:00", "end": "07:15:30"}},
+                "smart": {"door": {"url": "javascript:alert(1)"}},
+                "overrides": {"binary_sensor.front": {"url": "/\\evil.example/a"}},
+                "custom": [{"id": "c1", "entity": "binary_sensor.front", "url": "/lovelace/ok"}],
+                "external_alerts": [{"id": "e1", "url": "https://"}],
+            }
+        )
+        self.assertEqual(profile["context"]["quiet_hours"]["start"], "22:30")
+        self.assertEqual(profile["context"]["quiet_hours"]["end"], "07:15")
+        self.assertEqual(profile["smart"]["door"]["url"], "")
+        self.assertEqual(profile["overrides"]["binary_sensor.front"]["url"], "")
+        self.assertEqual(profile["custom"][0]["url"], "/lovelace/ok")
+        self.assertEqual(profile["external_alerts"][0]["url"], "")
+        self.assertEqual(climate_engine.parse_clock("07:30:00"), 450)
+        self.assertIsNone(climate_engine.parse_clock("07:30:99"))
+
+    async def test_per_profile_locks_concurrent_targets_and_forecast_rerun(self) -> None:
+        storage = _MemoryStorage()
+        events: list[str] = []
+        started_both = asyncio.Event()
+        in_flight = 0
+
+        class _ConcurrentServices:
+            def has_service(self, domain: str, _service: str) -> bool:
+                return domain == "notify"
+
+            async def async_call(self, domain: str, service: str, data: dict, **kwargs):
+                nonlocal in_flight
+                target = (kwargs.get("target") or {}).get("entity_id", [service])[0]
+                in_flight += 1
+                if in_flight == 2:
+                    started_both.set()
+                await asyncio.wait_for(started_both.wait(), timeout=1.0)
+                events.append(target)
+
+        hass = SimpleNamespace(states={}, services=_ConcurrentServices(), config=SimpleNamespace(language="en"))
+        manager = MOD["notifications"].NodaliaNotificationManager(hass, storage)
+        profile = MOD["notification_engine"].normalize_profile(
+            {
+                "enabled": True,
+                "notify": {"enabled": True, "entities": ["notify.phone_a", "notify.phone_b"], "min_severity": "info"},
+            }
+        )
+        delivered = await manager._async_send(
+            profile,
+            {"id": "door:1", "kind": "door", "title": "Door", "message": "Open", "severity": "warning", "mobile": "auto"},
+        )
+        self.assertEqual(delivered, 2)
+        self.assertEqual(set(events), {"notify.phone_a", "notify.phone_b"})
+
+    def test_normalize_session_rejects_non_json_serializable_values(self) -> None:
+        with self.assertRaises(ValueError):
+            MOD["capabilities"].normalize_session({"bad": object()})
+
+    async def test_storage_async_load_normalizes_corrupted_notification_runtime_subkeys(self) -> None:
+        class _FakeStore:
+            def __init__(self, *_args):
+                pass
+
+            async def async_load(self):
+                return {"notification_runtime": {"dismissed": {"default": ["a"]}, "inbox": "corrupted"}}
+
+        orig_store = MOD["storage"].Store
+        MOD["storage"].Store = _FakeStore
+        try:
+            store = MOD["storage"].NodaliaStorage(SimpleNamespace())
+            await store.async_load()
+            self.assertEqual(store.get("notification_runtime", "dismissed"), {"default": ["a"]})
+            self.assertEqual(store.get("notification_runtime", "inbox"), {})
+            self.assertEqual(store.get("notification_runtime", "snoozed"), {})
+            self.assertEqual(store.get("notification_runtime", "cooldowns"), {})
+        finally:
+            MOD["storage"].Store = orig_store
+
 
 if __name__ == "__main__":
     unittest.main()

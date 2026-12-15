@@ -16,13 +16,14 @@ def _mapping(value: Any) -> dict[str, Any]:
 def parse_clock(value: Any) -> int | None:
     text = str(value or "").strip()
     parts = text.split(":")
-    if len(parts) != 2:
+    if len(parts) not in {2, 3}:
         return None
     try:
         hour, minute = int(parts[0]), int(parts[1])
+        second = int(parts[2]) if len(parts) == 3 else 0
     except ValueError:
         return None
-    if not 0 <= hour <= 23 or not 0 <= minute <= 59:
+    if not 0 <= hour <= 23 or not 0 <= minute <= 59 or not 0 <= second <= 59:
         return None
     return hour * 60 + minute
 

@@ -1,5 +1,25 @@
 # Changelog
 
+## [3.0.1-alpha.2] - 2026-12-15
+
+Second audit pass covering notification delivery concurrency, input hardening, and schedule boundary reliability.
+
+### Security
+
+- Sanitize persisted `url` fields (`smart`, `overrides`, `custom`, `external_alerts`) during `normalize_profile` via `_safe_url` so unsafe URLs are never written to storage or echoed back via `nodalia/notifications/get`.
+- Catch non-JSON-serializable payloads cleanly in `normalize_session` (raising `ValueError` for `invalid_format` instead of unhandled `TypeError`) and strip whitespace on `entity_id` in API v3 climate/vacuum handlers.
+
+### Fixed
+
+- Accept `HH:MM:SS` clock strings emitted by Home Assistant time selectors in both climate schedules (`parse_clock`) and quiet hours (`normalize_clock`).
+- Use the timer-provided boundary timestamp (`max(now, dt_util.now())`) in `_async_schedule_boundary` so sub-millisecond early timer fires cannot re-apply the outgoing slot or spin, and guard climate service calls with a 15-second timeout.
+- Request a follow-up weather forecast pass when a profile is updated while a forecast refresh is already in flight instead of dropping the refresh for 15 minutes.
+- Normalize missing or corrupted `notification_runtime` subkeys (`cooldowns`, `dismissed`, `inbox`, `snoozed`) during `NodaliaStorage.async_load`.
+
+### Performance
+
+- Isolate notification delivery locks per profile (`_delivery_locks`) and dispatch outgoing mobile targets concurrently via `asyncio.gather` so a stalled notification endpoint cannot delay alerts to other devices or other profiles.
+
 ## [3.0.1-alpha.1] - 2026-12-15
 
 Security, reliability, and performance audit prerelease for Nodalia Cards Engine.

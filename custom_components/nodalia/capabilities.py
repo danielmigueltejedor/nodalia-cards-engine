@@ -26,7 +26,13 @@ class RevisionConflict(ValueError):
 
 
 def normalize_session(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, dict) or len(json.dumps(raw, allow_nan=False).encode()) > 16384:
+    if not isinstance(raw, dict):
+        raise ValueError("Session must be an object under 16 KiB")
+    try:
+        serialized = json.dumps(raw, allow_nan=False).encode()
+    except (TypeError, ValueError) as err:
+        raise ValueError("Session must be an object under 16 KiB") from err
+    if len(serialized) > 16384:
         raise ValueError("Session must be an object under 16 KiB")
     mode = raw.get("activeMode", "rooms")
     if mode not in {"rooms", "zone", "goto", "smart", "routines"}:
@@ -123,36 +129,39 @@ class NodaliaCapabilities:
         return {"profile_id": profile_id, "alert_id": normalized_alert_id, "until": expiry.isoformat()}
 
     def preview_climate(self, entity_id: str, raw: Any, at: str) -> dict[str, Any]:
-        if not entity_id.startswith("climate.") or self.hass.states.get(entity_id) is None or not isinstance(raw, dict):
+        entity = str(entity_id or "").strip()
+        if not entity.startswith("climate.") or self.hass.states.get(entity) is None or not isinstance(raw, dict):
             raise ValueError("An existing climate entity and schedule are required")
         when = parse_until(at)
         if when is None or when.tzinfo is None:
             raise ValueError("Preview time must include a timezone")
         tz = _resolve_timezone(getattr(self.hass.config, "time_zone", None))
         when = when.astimezone(tz)
-        schedule = normalize_schedule(entity_id, raw)
+        schedule = normalize_schedule(entity, raw)
         boundary = next_timer_at(schedule, when)
-        return {"entity_id": entity_id, "at": when.isoformat(), "time_zone": str(getattr(self.hass.config, "time_zone", "") or "UTC"), "schedule": schedule, "effective_slot": effective_slot(schedule, when), "next_change": boundary.isoformat() if boundary else None, "dry_run": True, "ignored_slots": max(0, len(raw.get("slots", [])) - len(schedule["slots"])) if isinstance(raw.get("slots"), list) else 0}
+        return {"entity_id": entity, "at": when.isoformat(), "time_zone": str(getattr(self.hass.config, "time_zone", "") or "UTC"), "schedule": schedule, "effective_slot": effective_slot(schedule, when), "next_change": boundary.isoformat() if boundary else None, "dry_run": True, "ignored_slots": max(0, len(raw.get("slots", [])) - len(schedule["slots"])) if isinstance(raw.get("slots"), list) else 0}
 
     def get_session(self, user_id: str, entity_id: str) -> dict[str, Any]:
-        if not user_id or not entity_id.startswith("vacuum.") or self.hass.states.get(entity_id) is None:
+        entity = str(entity_id or "").strip()
+        if not user_id or not entity.startswith("vacuum.") or self.hass.states.get(entity) is None:
             raise ValueError("An existing vacuum entity and authenticated user are required")
-        row = self.storage.get("vacuum_sessions", f"{user_id}:{entity_id}", {})
+        row = self.storage.get("vacuum_sessions", f"{user_id}:{entity}", {})
         row = row if isinstance(row, dict) else {}
-        return {"entity_id": entity_id, "revision": row.get("revision", 0), "session": deepcopy(row.get("session"))}
+        return {"entity_id": entity, "revision": row.get("revision", 0), "session": deepcopy(row.get("session"))}
 
     async def set_session(self, user_id: str, entity_id: str, raw: Any, expected_revision: int) -> dict[str, Any]:
+        entity = str(entity_id or "").strip()
         session = normalize_session(raw)
         if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 0:
             raise ValueError("Expected revision must be a nonnegative integer")
         async with self._session_lock:
-            current = self.get_session(user_id, entity_id)
+            current = self.get_session(user_id, entity)
             if current["revision"] != expected_revision:
                 raise RevisionConflict("Session changed; reload before saving")
-            key = f"{user_id}:{entity_id}"
+            key = f"{user_id}:{entity}"
             rows = self.storage.get_section("vacuum_sessions")
             if key not in rows and len(rows) >= 128:
                 raise ValueError("At most 128 saved vacuum sessions are supported")
-            result = {"entity_id": entity_id, "revision": expected_revision + 1, "session": session}
+            result = {"entity_id": entity, "revision": expected_revision + 1, "session": session}
             await self.storage.async_set("vacuum_sessions", key, result)
             return deepcopy(result)

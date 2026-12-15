@@ -15,7 +15,7 @@ from .const import STORAGE_KEY, STORAGE_SAVE_DELAY, STORAGE_VERSION
 def _default_data() -> dict[str, Any]:
     return {
         "notifications": {},
-        "notification_runtime": {"cooldowns": {}, "dismissed": {}, "inbox": {}},
+        "notification_runtime": {"cooldowns": {}, "dismissed": {}, "inbox": {}, "snoozed": {}},
         "climate_schedules": {},
         "news_history": {},
         "vacuum_sessions": {},
@@ -38,7 +38,16 @@ class NodaliaStorage:
         normalized = _default_data()
         for key, fallback in normalized.items():
             candidate = stored.get(key)
-            if isinstance(candidate, type(fallback)):
+            if not isinstance(candidate, type(fallback)):
+                continue
+            if key == "notification_runtime":
+                runtime_bucket = dict(fallback)
+                for subkey, subfallback in fallback.items():
+                    subcandidate = candidate.get(subkey)
+                    if isinstance(subcandidate, type(subfallback)):
+                        runtime_bucket[subkey] = subcandidate
+                normalized[key] = runtime_bucket
+            else:
                 normalized[key] = candidate
         self._data = normalized
 

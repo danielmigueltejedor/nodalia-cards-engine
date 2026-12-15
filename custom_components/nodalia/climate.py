@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from copy import deepcopy
+from datetime import datetime
 from typing import Any
 
 from homeassistant.core import Event, HomeAssistant
@@ -25,6 +27,7 @@ from .const import MAX_CLIMATE_SCHEDULES, MAX_CLIMATE_SLOTS
 from .storage import NodaliaStorage
 
 _LOGGER = logging.getLogger(__name__)
+CLIMATE_SERVICE_TIMEOUT_SECONDS = 15.0
 
 
 class NodaliaClimateManager:
@@ -193,20 +196,21 @@ class NodaliaClimateManager:
         until = override_until(schedule, now)
         return until is not None and until > now
 
-    async def _async_clear_expired_overrides(self) -> None:
-        now = dt_util.now()
+    async def _async_clear_expired_overrides(self, now: datetime | None = None) -> None:
+        reference = now if now is not None else dt_util.now()
         for entity_id, schedule in tuple(self._schedules.items()):
-            if "override" not in schedule or self._override_is_active(schedule, now):
+            if "override" not in schedule or self._override_is_active(schedule, reference):
                 continue
             schedule.pop("override", None)
             await self.storage.async_set("climate_schedules", entity_id, schedule)
 
-    async def _async_apply_all(self) -> None:
+    async def _async_apply_all(self, now: datetime | None = None) -> None:
+        reference = now if now is not None else dt_util.now()
         for schedule in tuple(self._schedules.values()):
-            await self._async_apply_schedule(schedule)
+            await self._async_apply_schedule(schedule, reference)
 
-    async def _async_apply_schedule(self, schedule: dict[str, Any]) -> bool:
-        slot = effective_slot(schedule, dt_util.now())
+    async def _async_apply_schedule(self, schedule: dict[str, Any], now: datetime | None = None) -> bool:
+        slot = effective_slot(schedule, now if now is not None else dt_util.now())
         if slot is None:
             return False
         entity_id = str(schedule.get("entity_id") or "")
@@ -216,22 +220,28 @@ class NodaliaClimateManager:
         try:
             hvac_mode = str(slot.get("hvac_mode") or "").strip()
             if hvac_mode and str(state.state) != hvac_mode:
-                await self.hass.services.async_call(
-                    "climate",
-                    "set_hvac_mode",
-                    {"hvac_mode": hvac_mode},
-                    blocking=True,
-                    target={"entity_id": [entity_id]},
+                await asyncio.wait_for(
+                    self.hass.services.async_call(
+                        "climate",
+                        "set_hvac_mode",
+                        {"hvac_mode": hvac_mode},
+                        blocking=True,
+                        target={"entity_id": [entity_id]},
+                    ),
+                    timeout=CLIMATE_SERVICE_TIMEOUT_SECONDS,
                 )
             if hvac_mode != "off":
                 temperature_data = self._temperature_service_data(slot)
                 if temperature_data and not self._temperature_matches(state.attributes, temperature_data):
-                    await self.hass.services.async_call(
-                        "climate",
-                        "set_temperature",
-                        temperature_data,
-                        blocking=True,
-                        target={"entity_id": [entity_id]},
+                    await asyncio.wait_for(
+                        self.hass.services.async_call(
+                            "climate",
+                            "set_temperature",
+                            temperature_data,
+                            blocking=True,
+                            target={"entity_id": [entity_id]},
+                        ),
+                        timeout=CLIMATE_SERVICE_TIMEOUT_SECONDS,
                     )
             for attribute, service, field in (
                 ("preset_mode", "set_preset_mode", "preset_mode"),
@@ -239,15 +249,18 @@ class NodaliaClimateManager:
             ):
                 value = str(slot.get(attribute) or "").strip()
                 if value and str(state.attributes.get(attribute) or "") != value:
-                    await self.hass.services.async_call(
-                        "climate",
-                        service,
-                        {field: value},
-                        blocking=True,
-                        target={"entity_id": [entity_id]},
+                    await asyncio.wait_for(
+                        self.hass.services.async_call(
+                            "climate",
+                            service,
+                            {field: value},
+                            blocking=True,
+                            target={"entity_id": [entity_id]},
+                        ),
+                        timeout=CLIMATE_SERVICE_TIMEOUT_SECONDS,
                     )
             return True
-        except HomeAssistantError as err:
+        except (HomeAssistantError, TimeoutError) as err:
             _LOGGER.warning("Nodalia could not apply climate schedule to %s: %s", entity_id, err)
             return False
 
@@ -295,17 +308,17 @@ class NodaliaClimateManager:
         if old_value in {"unknown", "unavailable"} and new_value not in {"unknown", "unavailable"}:
             await self._async_apply_schedule(schedule)
 
-    def _reschedule(self) -> None:
+    def _reschedule(self, now: datetime | None = None) -> None:
         if self._unsub_timer is not None:
             self._unsub_timer()
             self._unsub_timer = None
         if not self._started:
             return
-        now = dt_util.now()
+        reference = now if now is not None else dt_util.now()
         candidates = [
             candidate
             for schedule in self._schedules.values()
-            if (candidate := next_timer_at(schedule, now)) is not None
+            if (candidate := next_timer_at(schedule, reference)) is not None
         ]
         if not candidates:
             return
@@ -315,8 +328,10 @@ class NodaliaClimateManager:
             min(candidates),
         )
 
-    async def _async_schedule_boundary(self, _now) -> None:
+    async def _async_schedule_boundary(self, now) -> None:
         self._unsub_timer = None
-        await self._async_clear_expired_overrides()
-        await self._async_apply_all()
-        self._reschedule()
+        current = dt_util.now()
+        reference = max(now, current) if isinstance(now, datetime) and now.tzinfo is not None else current
+        await self._async_clear_expired_overrides(reference)
+        await self._async_apply_all(reference)
+        self._reschedule(reference)
