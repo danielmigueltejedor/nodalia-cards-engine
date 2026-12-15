@@ -54,9 +54,17 @@ class NodaliaNotificationManager:
         self._unsub_state_listener: Callable[[], None] | None = None
         self._unsub_forecast: Callable[[], None] | None = None
         self._forecast_lock = asyncio.Lock()
-        self._delivery_lock = asyncio.Lock()
+        self._forecast_rerun_requested = False
+        self._delivery_locks: dict[str, asyncio.Lock] = {}
         self._forecast_task: asyncio.Task | None = None
         self._started = False
+
+    def _delivery_lock_for(self, profile_id: str) -> asyncio.Lock:
+        lock = self._delivery_locks.get(profile_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._delivery_locks[profile_id] = lock
+        return lock
 
     def _read_runtime(self, key: str, default: Any) -> Any:
         reader = getattr(self.storage, "get_readonly", self.storage.get)
@@ -148,6 +156,7 @@ class NodaliaNotificationManager:
         if normalized_id not in self._profiles:
             return False
         del self._profiles[normalized_id]
+        self._delivery_locks.pop(normalized_id, None)
         deleted = await self.storage.async_delete("notifications", normalized_id)
         self._cleanup_profile_runtime(normalized_id)
         self._rebuild_listener()
@@ -477,7 +486,7 @@ class NodaliaNotificationManager:
         profile: dict[str, Any],
         alert: dict[str, Any],
     ) -> int:
-        async with self._delivery_lock:
+        async with self._delivery_lock_for(profile_id):
             alert_id = str(alert.get("id") or "")
             if self.is_snoozed(profile_id, alert_id):
                 return 0
@@ -561,29 +570,13 @@ class NodaliaNotificationManager:
         if notification_data:
             legacy_payload["data"] = notification_data
 
-        delivered = 0
         modern_targets = []
         for entity_id in notify.get("entities", []):
             target = str(entity_id or "").strip()
             if target.startswith("notify.") and target not in modern_targets:
                 modern_targets.append(target)
-        if modern_targets and self.hass.services.has_service("notify", "send_message"):
-            for target in modern_targets:
-                try:
-                    await asyncio.wait_for(
-                        self.hass.services.async_call(
-                            "notify",
-                            "send_message",
-                            entity_payload,
-                            blocking=True,
-                            target={"entity_id": [target]},
-                        ),
-                        timeout=NOTIFY_SEND_TIMEOUT_SECONDS,
-                    )
-                    delivered += 1
-                except Exception as err:  # noqa: BLE001 - notify platforms raise mixed errors
-                    _LOGGER.warning("Nodalia notification target %s failed: %s", target, err)
 
+        service_targets: list[tuple[str, str]] = []
         seen_services: set[str] = set()
         for service_name in notify.get("services", []):
             service = str(service_name or "").strip().lower()
@@ -591,8 +584,27 @@ class NodaliaNotificationManager:
                 continue
             seen_services.add(service)
             service_part = service.split(".", 1)[1]
-            if not self.hass.services.has_service("notify", service_part):
-                continue
+            if self.hass.services.has_service("notify", service_part):
+                service_targets.append((service, service_part))
+
+        async def _send_modern(target: str) -> int:
+            try:
+                await asyncio.wait_for(
+                    self.hass.services.async_call(
+                        "notify",
+                        "send_message",
+                        entity_payload,
+                        blocking=True,
+                        target={"entity_id": [target]},
+                    ),
+                    timeout=NOTIFY_SEND_TIMEOUT_SECONDS,
+                )
+                return 1
+            except Exception as err:  # noqa: BLE001 - notify platforms raise mixed errors
+                _LOGGER.warning("Nodalia notification target %s failed: %s", target, err)
+                return 0
+
+        async def _send_legacy(service: str, service_part: str) -> int:
             try:
                 await asyncio.wait_for(
                     self.hass.services.async_call(
@@ -603,10 +615,19 @@ class NodaliaNotificationManager:
                     ),
                     timeout=NOTIFY_SEND_TIMEOUT_SECONDS,
                 )
-                delivered += 1
+                return 1
             except Exception as err:  # noqa: BLE001 - notify platforms raise mixed errors
                 _LOGGER.warning("Nodalia notification service %s failed: %s", service, err)
-        return delivered
+                return 0
+
+        tasks = []
+        if modern_targets and self.hass.services.has_service("notify", "send_message"):
+            tasks.extend(_send_modern(target) for target in modern_targets)
+        tasks.extend(_send_legacy(service, service_part) for service, service_part in service_targets)
+        if not tasks:
+            return 0
+        results = await asyncio.gather(*tasks)
+        return sum(results)
 
     def _template_values(
         self,
@@ -692,42 +713,51 @@ class NodaliaNotificationManager:
         return isinstance(until, (int, float)) and until > dt_util.utcnow().timestamp()
 
     def _queue_forecast_refresh(self) -> None:
-        if self._started and (self._forecast_task is None or self._forecast_task.done()):
+        if not self._started:
+            return
+        if self._forecast_task is None or self._forecast_task.done():
+            self._forecast_rerun_requested = False
             self._forecast_task = self.hass.async_create_task(self._async_forecast_tick())
+        else:
+            self._forecast_rerun_requested = True
 
     async def _async_forecast_tick(self, _now=None) -> None:
         if not self._started or self._forecast_lock.locked():
             return
         async with self._forecast_lock:
-            entities = {entity_id for profile in self._profiles.values() if profile.get("enabled") for entity_id in profile.get("entities", {}).get("weather", [])}
-            for entity_id in sorted(entities):
-                state = self.hass.states.get(entity_id)
-                if state is None or not self._started:
-                    continue
-                try:
-                    features = int(state.attributes.get("supported_features") or 0)
-                except (TypeError, ValueError, OverflowError):
-                    continue
-                forecast_type = "hourly" if features & 2 else "daily" if features & 1 else "twice_daily" if features & 4 else ""
-                if not forecast_type:
-                    continue
-                try:
-                    response = await asyncio.wait_for(self.hass.services.async_call("weather", "get_forecasts", {"entity_id": entity_id, "type": forecast_type}, blocking=True, return_response=True), timeout=15)
-                except Exception as err:
-                    _LOGGER.debug("Nodalia weather forecast unavailable for %s: %s", entity_id, type(err).__name__)
-                    continue
-                if not self._started or not isinstance(response, dict):
-                    continue
-                entity_response = response.get(entity_id)
-                forecast = entity_response.get("forecast", []) if isinstance(entity_response, dict) else []
-                for profile_id, profile in tuple(self._profiles.items()):
-                    if not profile.get("enabled") or entity_id not in profile.get("entities", {}).get("weather", []):
+            while self._started:
+                self._forecast_rerun_requested = False
+                entities = {entity_id for profile in self._profiles.values() if profile.get("enabled") for entity_id in profile.get("entities", {}).get("weather", [])}
+                for entity_id in sorted(entities):
+                    state = self.hass.states.get(entity_id)
+                    if state is None or not self._started:
                         continue
-                    current_state = self.hass.states.get(entity_id)
-                    if current_state is None:
+                    try:
+                        features = int(state.attributes.get("supported_features") or 0)
+                    except (TypeError, ValueError, OverflowError):
                         continue
-                    alerts = evaluate_forecasts(profile, entity_id, forecast, current_state.attributes, dt_util.now(), self._template_values(profile, entity_id, profile_id), str(profile.get("language") or getattr(self.hass.config, "language", "en")))
-                    for alert in alerts:
-                        if self._inbox_has_id(profile_id, alert["id"]):
+                    forecast_type = "hourly" if features & 2 else "daily" if features & 1 else "twice_daily" if features & 4 else ""
+                    if not forecast_type:
+                        continue
+                    try:
+                        response = await asyncio.wait_for(self.hass.services.async_call("weather", "get_forecasts", {"entity_id": entity_id, "type": forecast_type}, blocking=True, return_response=True), timeout=15)
+                    except Exception as err:
+                        _LOGGER.debug("Nodalia weather forecast unavailable for %s: %s", entity_id, type(err).__name__)
+                        continue
+                    if not self._started or not isinstance(response, dict):
+                        continue
+                    entity_response = response.get(entity_id)
+                    forecast = entity_response.get("forecast", []) if isinstance(entity_response, dict) else []
+                    for profile_id, profile in tuple(self._profiles.items()):
+                        if not profile.get("enabled") or entity_id not in profile.get("entities", {}).get("weather", []):
                             continue
-                        await self._async_deliver_if_allowed(profile_id, profile, alert)
+                        current_state = self.hass.states.get(entity_id)
+                        if current_state is None:
+                            continue
+                        alerts = evaluate_forecasts(profile, entity_id, forecast, current_state.attributes, dt_util.now(), self._template_values(profile, entity_id, profile_id), str(profile.get("language") or getattr(self.hass.config, "language", "en")))
+                        for alert in alerts:
+                            if self._inbox_has_id(profile_id, alert["id"]):
+                                continue
+                            await self._async_deliver_if_allowed(profile_id, profile, alert)
+                if not self._forecast_rerun_requested:
+                    break

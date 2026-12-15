@@ -6,7 +6,7 @@ from typing import Final
 
 DOMAIN: Final = "nodalia"
 INTEGRATION_NAME: Final = "Nodalia Cards Engine"
-INTEGRATION_VERSION: Final = "3.0.1-alpha.1"
+INTEGRATION_VERSION: Final = "3.0.1-alpha.2"
 API_VERSION: Final = 3
 API_MIN_VERSION: Final = 1
 API_MAX_VERSION: Final = 3
